@@ -56,8 +56,14 @@ func (x *EtcdStorage) GetName() string {
 }
 
 // Capabilities 声明 etcd 存储支持的能力
-// etcd 通过 Txn API 提供原生 CAS，通过 revision 提供有序时间语义，
-// 且原生支持 Watch 能力。
+// etcd 通过 Txn API（CreateRevision / ModRevision 比较）提供原生 CAS，
+// 通过 Delete 的 revision 条件提供原子条件删除，且原生支持 Watch。
+//
+// ReliableTime 的口径要说清楚：etcd 没有服务端时间 API，GetTime 默认返回本机时间。
+// 声明它是因为 etcd 生产集群普遍有 NTP 同步、同机房部署下本机时钟即足够可靠；
+// 时钟未对齐的部署必须通过 EtcdStorageOptions.SetTimeProvider 注入外部时间源。
+// CAS 本身完全不依赖这个时间（revision 是服务端单调分配的），
+// 所以时间偏差只影响租约过期判断的精度，不影响互斥性。
 func (x *EtcdStorage) Capabilities() []storage.StorageCapability {
 	return []storage.StorageCapability{
 		storage.CapabilityCAS,
@@ -237,12 +243,15 @@ func (x *EtcdStorage) Get(ctx context.Context, lockId string) (string, error) {
 	return value.Json, nil
 }
 
-// GetTime 获取 etcd 服务端时间
-// etcd 没有直接的时间 API，但可以使用 Get 操作的时间戳近似
-// 或使用本地时间（etcd 集群通常有 NTP 同步）
-// 注意：这里返回本地时间，因为 etcd 没有直接的服务端时间 API
-// 在生产环境中，可注入 go-ntp-time-provider 替代
+// GetTime 获取当前时间。
+//
+// etcd 没有直接的服务端时间 API。etcd 集群自身通常有 NTP 同步，本机时钟与
+// 集群时钟一般一致，因此默认返回本机时间；但跨地域/未对齐时钟的部署下，
+// 应通过 EtcdStorageOptions.SetTimeProvider 注入外部时间源（如 NTP）。
 func (x *EtcdStorage) GetTime(ctx context.Context) (time.Time, error) {
+	if x.options != nil && x.options.TimeProvider != nil {
+		return x.options.TimeProvider.GetTime(ctx)
+	}
 	return time.Now(), nil
 }
 
