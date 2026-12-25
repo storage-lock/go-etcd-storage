@@ -10,10 +10,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 用 go.mod 里的 go directive 作为 CI 的 Go 版本：依赖里出现要求更高
+      # 版本的模块（如 go.etcd.io/etcd/client/v3 v3.7.3 要求 go 1.26）时，
+      # setup-go 会在 1.23 工具链下直接报 "requires go >= 1.26"，此时必须
+      # 让 CI 跟着 go.mod 走，而不是把版本写死在 workflow 里。
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.23'
+          go-version-file: go.mod
 
       # 只用 go.mod 里声明的已发布依赖，与下游 go get 拿到的形态一致。
       - name: Build
