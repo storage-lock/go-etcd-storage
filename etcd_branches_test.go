@@ -164,7 +164,8 @@ func TestEtcdStorage_OptionsAndLifecycle(t *testing.T) {
 
 	s := newTestEtcd(t, &fakeKV{}, &fakeWatcher{})
 	assert.Equal(t, EtcdStorageName, s.GetName())
-	assert.Len(t, s.Capabilities(), 4)
+	assert.Len(t, s.Capabilities(), 5)
+	assert.True(t, storage.HasCapability(s, storage.CapabilityAtomicBatch))
 	assert.Equal(t, "locks/lock/id", s.lockKey("id"))
 	assert.Equal(t, "locks/lock/", s.lockPrefix())
 	now, err := s.GetTime(context.Background())

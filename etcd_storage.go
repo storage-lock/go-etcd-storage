@@ -70,6 +70,7 @@ func (x *EtcdStorage) Capabilities() []storage.StorageCapability {
 		storage.CapabilityReliableTime,
 		storage.CapabilityAtomicDelete,
 		storage.CapabilityWatch,
+		storage.CapabilityAtomicBatch,
 	}
 }
 
@@ -347,3 +348,124 @@ func (x *EtcdStorage) Watch(ctx context.Context, lockId string) (<-chan *storage
 }
 
 // ------------------------------------------------ ---------------------------------------------------------------------
+
+// CompareAndSwapBatch 把多个 key 的条件写放进同一个 etcd Txn。
+//
+// etcd Txn 的语义正好是"全部 Compare 成立才执行 Then 里的全部 Op，否则一条都不执行"，
+// 因此不需要进程内加锁：多 key 的全有全无由 Raft 共识保证。
+//
+// 实现要点：
+//   - ExpectedVersion == 0 用 CreateRevision==0 比较（"必须不存在"）；非 0 先 Get 读
+//     当前记录，再用 ModRevision 比较。这里不能用 key 的 Version 字段做 Compare 目标，
+//     因为 etcd 的 Version 是 key 自身的修改次数，与 LockInformation.Version 无关。
+//   - 只读一次：每个 op 在组装 Txn 前做一次 Get，读到的 ModRevision 就是 Then 的条件。
+//     两者之间若有并发修改，Commit 会失败（Succeeded=false），不会被误写成成功。
+//   - Txn 失败时无法直接得知是哪个 op 冲突，按 CASOp 约定复查后返回 ErrVersionMiss /
+//     ErrLockAlreadyExists —— 上层只关心"整批没生效、可重试"。
+//   - 参数非法时在任何存储访问之前返回，保证一个 key 都不写。
+func (x *EtcdStorage) CompareAndSwapBatch(ctx context.Context, ops []storage.CASOp) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ops))
+	for _, op := range ops {
+		if op.LockID == "" || op.Information == nil || op.NewVersion == 0 {
+			return storage_lock.ErrInvalidOptions
+		}
+		if _, dup := seen[op.LockID]; dup {
+			return storage_lock.ErrInvalidOptions
+		}
+		seen[op.LockID] = struct{}{}
+	}
+
+	// 逐 key 取当前 ModRevision / 确认是否存在。任一步失败都不进入 Txn。
+	type keyState struct {
+		key string
+		rev int64 // 0 表示 key 不存在
+		cas storage.CASOp
+	}
+	states := make([]keyState, 0, len(ops))
+	for _, op := range ops {
+		key := x.lockKey(op.LockID)
+		state := keyState{key: key, cas: op}
+		expectedNotExist := op.ExpectedVersion == 0
+		if expectedNotExist {
+			// 不存在的前提由 CreateRevision==0 直接表达，无需读取。
+			states = append(states, state)
+			continue
+		}
+		resp, err := x.client.Get(ctx, x.lockKey(op.LockID))
+		if err != nil {
+			return err
+		}
+		if len(resp.Kvs) == 0 {
+			return storage_lock.ErrVersionMiss
+		}
+		current := &etcdLockValue{}
+		if err := json.Unmarshal(resp.Kvs[0].Value, current); err != nil {
+			return err
+		}
+		currentVersion, err := strconv.ParseUint(current.Version, 10, 64)
+		if err != nil {
+			return err
+		}
+		if storage.Version(currentVersion) != op.ExpectedVersion {
+			return storage_lock.ErrVersionMiss
+		}
+		if resp.Kvs[0].ModRevision == 0 {
+			// ModRevision 为 0 的 key 在 etcd 里只可能是"不存在"，防御性处理。
+			return storage_lock.ErrVersionMiss
+		}
+		state.rev = resp.Kvs[0].ModRevision
+		states = append(states, state)
+	}
+
+	cmps := make([]clientv3.Cmp, 0, len(states))
+	thens := make([]clientv3.Op, 0, len(states))
+	for _, state := range states {
+		if state.cas.ExpectedVersion == 0 {
+			cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(state.key), "=", 0))
+		} else {
+			cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(state.key), "=", state.rev))
+		}
+		newValue := &etcdLockValue{
+			Version: strconv.FormatUint(uint64(state.cas.NewVersion), 10),
+			Json:    state.cas.Information.ToJsonString(),
+		}
+		// etcdLockValue 只含字符串，序列化不会失败。
+		valueBytes, _ := json.Marshal(newValue)
+		thens = append(thens, clientv3.OpPut(state.key, string(valueBytes)))
+	}
+
+	resp, err := x.client.Txn(ctx).If(cmps...).Then(thens...).Else().Commit()
+	if err != nil {
+		return err
+	}
+	if !resp.Succeeded {
+		// 任一 key 的前提在 Commit 时刻不再成立。区分"已存在"与"版本不匹配"需要逐 key
+		// 复查，但契约只要求"整批没生效、错误可用来重试"，统一返回 ErrVersionMiss；
+		// 若批次里有 ExpectedVersion==0 的 op 且冲突，则语义上更接近 ErrLockAlreadyExists，
+		// 这里沿用 memory 实现的判定：先看是否存在创建冲突。
+		return x.batchConflict(ctx, ops)
+	}
+	return nil
+}
+
+// batchConflict 在 Txn 失败后复查每个"必须不存在"的 key，判断冲突类型。
+// 只要有一个 ExpectedVersion==0 的 key 现在存在，就是 ErrLockAlreadyExists；
+// 否则是版本不匹配 ErrVersionMiss。复查本身不需要原子性：批次已经确定没有生效。
+func (x *EtcdStorage) batchConflict(ctx context.Context, ops []storage.CASOp) error {
+	for _, op := range ops {
+		if op.ExpectedVersion != 0 {
+			continue
+		}
+		resp, err := x.client.Get(ctx, x.lockKey(op.LockID))
+		if err != nil {
+			return err
+		}
+		if len(resp.Kvs) > 0 {
+			return storage_lock.ErrLockAlreadyExists
+		}
+	}
+	return storage_lock.ErrVersionMiss
+}
