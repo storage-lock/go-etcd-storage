@@ -23,6 +23,7 @@ import (
 type EtcdStorage struct {
 	options *EtcdStorageOptions
 	client  *clientv3.Client
+	lease   *etcdLeaseManager
 }
 
 var _ storage.Storage = &EtcdStorage{}
@@ -80,7 +81,20 @@ func (x *EtcdStorage) Init(ctx context.Context) error {
 		return err
 	}
 	x.client = client
+	x.lease = newEtcdLeaseManager(client, x.options)
 	return nil
+}
+
+// BindRecordLease 声明本存储会在写路径上按记录租期给 key 挂 etcd 服务端租约。
+// 租约模式由 EtcdStorageOptions.LeaseTTL 控制；关闭时返回 false，
+// 让上层文档把"过期只能靠客户端时间戳"如实标成已知限制。
+func (x *EtcdStorage) BindRecordLease() bool {
+	return x.lease.Enabled()
+}
+
+// LeaseMode 返回记录级服务端租约的当前模式（disabled / held-only / all）。
+func (x *EtcdStorage) LeaseMode() EtcdLeaseMode {
+	return x.lease.Mode()
 }
 
 // lockKey 返回 etcd 中存储锁信息的 key
@@ -110,20 +124,49 @@ func (x *EtcdStorage) CreateWithVersion(ctx context.Context, lockId string, vers
 	// etcdLockValue 只含字符串，序列化不会失败。
 	valueBytes, _ := json.Marshal(value)
 
+	// 租约在 Txn 之前安排好：Put 附着租约是同一次 Txn 里的原子动作，
+	// 记录从创建那一刻起就挂在服务端计时器上。
+	plan, _ := x.lease.prepare(ctx, key, lockInformation, x.recordNow(ctx))
+	// 租约挂不上（如 etcd 拒绝 Grant）不影响这次写入：记录本身仍按 LeaseExpireTime 生效，
+	// 失去的只是服务端兜底删除。写入成功不因租约错误而回报失败。
+
 	// Txn: 如果 key 的 CreateRevision == 0（不存在），则 Put
 	txn := x.client.Txn(ctx).
 		If(clientv3.Compare(clientv3.CreateRevision(key), "=", 0)).
-		Then(clientv3.OpPut(key, string(valueBytes))).
+		Then(clientv3.OpPut(key, string(valueBytes), x.putOpts(plan)...)).
 		Else()
 
 	resp, err := txn.Commit()
 	if err != nil {
+		x.lease.abandon(plan)
 		return err
 	}
 	if !resp.Succeeded {
+		x.lease.abandon(plan)
 		return storage_lock.ErrVersionMiss
 	}
+	// 摘掉租约不影响记录内容：挂载失败只是失去服务端兜底删除，
+	// 记录的有效性判定仍由 LeaseExpireTime 与 GetTime 决定。
+	x.lease.into(key, plan, lockInformation)
 	return nil
+}
+
+// recordNow 返回与 GetTime 同源的时间，供租约派生使用；失败退回本机时间。
+// 租约只能在记录"按这枚时钟已过期"之后才删除，两处必须共用同一枚时钟。
+func (x *EtcdStorage) recordNow(ctx context.Context) time.Time {
+	if now, err := x.GetTime(ctx); err == nil {
+		return now
+	}
+	return time.Now()
+}
+
+// putOpts 把租约计划翻译成 Put 的选项。没有租约时是普通 Put：
+// 普通 Put 会让 key 从它原先所在的租约上解绑，语义上等价于"清掉原来的兜底租约"。
+func (x *EtcdStorage) putOpts(plan *leasePlan) []clientv3.OpOption {
+	if plan == nil || plan.putLease == clientv3.NoLease {
+		return nil
+	}
+	return []clientv3.OpOption{clientv3.WithLease(plan.putLease)}
 }
 
 // UpdateWithVersion 原子更新锁记录
@@ -166,20 +209,31 @@ func (x *EtcdStorage) UpdateWithVersion(ctx context.Context, lockId string, exce
 	// etcdLockValue 只含字符串，序列化不会失败。
 	newValueBytes, _ := json.Marshal(newValue)
 
+	// 租约按"本次要落盘的记录内容"派生。续租时记录的 LeaseExpireTime 会被推后，
+	// 这里会把租约续满到新的到期点。
+	plan, _ := x.lease.prepare(ctx, key, lockInformation, x.recordNow(ctx))
+	// 租约挂不上（如 etcd 拒绝 Grant）不影响这次写入：记录本身仍按 LeaseExpireTime 生效，
+	// 失去的只是服务端兜底删除。写入成功不因租约错误而回报失败。
+
 	// Txn: 如果 value 中的 version 仍为 exceptedVersion，则 Put
 	// 使用 ModRevision 作为乐观锁保护并发更新
 	txn := x.client.Txn(ctx).
 		If(clientv3.Compare(clientv3.ModRevision(key), "=", getResp.Kvs[0].ModRevision)).
-		Then(clientv3.OpPut(key, string(newValueBytes))).
+		Then(clientv3.OpPut(key, string(newValueBytes), x.putOpts(plan)...)).
 		Else()
 
 	resp, err := txn.Commit()
 	if err != nil {
+		x.lease.abandon(plan)
 		return err
 	}
 	if !resp.Succeeded {
+		x.lease.abandon(plan)
 		return storage_lock.ErrVersionMiss
 	}
+	// 摘掉租约不影响记录内容：挂载失败只是失去服务端兜底删除，
+	// 记录的有效性判定仍由 LeaseExpireTime 与 GetTime 决定。
+	x.lease.into(key, plan, lockInformation)
 	return nil
 }
 
@@ -223,6 +277,8 @@ func (x *EtcdStorage) DeleteWithVersion(ctx context.Context, lockId string, exce
 	if !resp.Succeeded {
 		return storage_lock.ErrVersionMiss
 	}
+	// 记录已经删除，撤销它对应的租约；失败只影响资源回收，不影响语义。
+	x.lease.forDelete(key)
 	return nil
 }
 
@@ -246,9 +302,15 @@ func (x *EtcdStorage) Get(ctx context.Context, lockId string) (string, error) {
 
 // GetTime 获取当前时间。
 //
-// etcd 没有直接的服务端时间 API。etcd 集群自身通常有 NTP 同步，本机时钟与
-// 集群时钟一般一致，因此默认返回本机时间；但跨地域/未对齐时钟的部署下，
+// etcd 的公开 API 没有服务端时间接口（LeaseTimeToLive 响应不含集群时钟，
+// 只能由 GrantedTTL 与剩余 TTL 反推出一个误差约 1s 的估计，实测偏差可达 1s，
+// 不适合作为锁边界判断的时钟源）。租约边界因此仍由这里的时间决定：
+// etcd 集群自身通常有 NTP 同步，默认返回本机时间；跨地域/未对齐时钟的部署下，
 // 应通过 EtcdStorageOptions.SetTimeProvider 注入外部时间源（如 NTP）。
+//
+// 服务端租约（LeaseTTL）不与本时钟冲突：租约的到期点按同一枚时钟派生，
+// 它的作用是让"持有者崩溃且无人续租"的记录由 etcd 自己清掉，
+// 其它参与者不必再依赖自己的壁钟去判断这条记录是否失效。
 func (x *EtcdStorage) GetTime(ctx context.Context) (time.Time, error) {
 	if x.options != nil && x.options.TimeProvider != nil {
 		return x.options.TimeProvider.GetTime(ctx)
@@ -259,6 +321,11 @@ func (x *EtcdStorage) GetTime(ctx context.Context) (time.Time, error) {
 // Close 关闭存储引擎
 // 连接由 ConnectionManager 管理，Storage 只清空引用
 func (x *EtcdStorage) Close(ctx context.Context) error {
+	// 撤销本进程持有的记录级租约：进程退出后没人续保，留着只会是孤儿租约。
+	// 撤销失败无害（TTL 到点由 etcd 自行回收），不影响 Close 的语义。
+	if x.lease != nil {
+		x.lease.forget()
+	}
 	x.client = nil
 	return nil
 }
@@ -422,6 +489,8 @@ func (x *EtcdStorage) CompareAndSwapBatch(ctx context.Context, ops []storage.CAS
 
 	cmps := make([]clientv3.Cmp, 0, len(states))
 	thens := make([]clientv3.Op, 0, len(states))
+	plans := make(map[string]*leasePlan, len(states))
+	recordNow := x.recordNow(ctx)
 	for _, state := range states {
 		if state.cas.ExpectedVersion == 0 {
 			cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(state.key), "=", 0))
@@ -434,20 +503,35 @@ func (x *EtcdStorage) CompareAndSwapBatch(ctx context.Context, ops []storage.CAS
 		}
 		// etcdLockValue 只含字符串，序列化不会失败。
 		valueBytes, _ := json.Marshal(newValue)
-		thens = append(thens, clientv3.OpPut(state.key, string(valueBytes)))
+		// 整批是同一个 Txn，租约必须在提交前全部安排好：任一 op 的写入都会带着
+		// 它自己的租约，和单 key 路径一样按记录内容派生。
+		plan, _ := x.lease.prepare(ctx, state.key, state.cas.Information, recordNow)
+		plans[state.key] = plan
+		thens = append(thens, clientv3.OpPut(state.key, string(valueBytes), x.putOpts(plan)...))
 	}
 
 	resp, err := x.client.Txn(ctx).If(cmps...).Then(thens...).Else().Commit()
 	if err != nil {
+		for _, plan := range plans {
+			x.lease.abandon(plan)
+		}
 		return err
 	}
 	if !resp.Succeeded {
+		for _, plan := range plans {
+			x.lease.abandon(plan)
+		}
 		// 任一 key 的前提在 Commit 时刻不再成立。区分"已存在"与"版本不匹配"需要逐 key
 		// 复查，但契约只要求"整批没生效、错误可用来重试"，统一返回 ErrVersionMiss；
 		// 若批次里有 ExpectedVersion==0 的 op 且冲突，则语义上更接近 ErrLockAlreadyExists，
 		// 这里沿用 memory 实现的判定：先看是否存在创建冲突。
 		return x.batchConflict(ctx, ops)
 	}
+	for _, state := range states {
+		x.lease.into(state.key, plans[state.key], state.cas.Information)
+	}
+	// 与单 key 路径一致：批次已经提交成功，挂租约失败只影响服务端兜底删除，
+	// 不影响记录内容与锁语义，因此不把租约错误当作写入失败返回。
 	return nil
 }
 
