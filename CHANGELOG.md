@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### 修复
+
+- 升到 go-storage v0.2.0 / go-storage-lock v0.3.8。`etcd_lease_test.go` 用到的
+  `storage.LeaseBinder` 与 `BindRecordLease` 在 go-storage v0.2.0 引入，
+  v0.1.1 下 `GOWORK=off`（下游视角）会 `undefined`。
+
 ## v0.2.0
 _发布日期：2026-12-30_
 
