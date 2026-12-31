@@ -27,6 +27,7 @@ type EtcdStorage struct {
 }
 
 var _ storage.Storage = &EtcdStorage{}
+var _ storage.HealthCheckable = &EtcdStorage{}
 
 // NewEtcdStorage 创建一个基于 etcd 的存储引擎
 func NewEtcdStorage(ctx context.Context, options *EtcdStorageOptions) (*EtcdStorage, error) {
@@ -552,4 +553,16 @@ func (x *EtcdStorage) batchConflict(ctx context.Context, ops []storage.CASOp) er
 		}
 	}
 	return storage_lock.ErrVersionMiss
+}
+
+// ------------------------------------------------ ---------------------------------------------------------------------
+
+// Health 实现 storage.HealthCheckable：对锁 key 前缀做一次只取计数的 Range 请求，
+// 验证 etcd 客户端与集群可达（读请求可被任意成员线性一致地应答）。
+func (x *EtcdStorage) Health(ctx context.Context) error {
+	if x.client == nil {
+		return fmt.Errorf("etcd storage not initialized (client is nil), check Init")
+	}
+	_, err := x.client.Get(ctx, x.lockPrefix(), clientv3.WithCountOnly(), clientv3.WithLimit(1))
+	return err
 }
